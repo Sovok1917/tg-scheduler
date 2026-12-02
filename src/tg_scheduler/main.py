@@ -5,17 +5,24 @@ import logging
 import secrets
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, tzinfo
 from typing import Any
 
 from aiohttp import web
 from telethon import TelegramClient, events, utils
-from telethon.errors import RPCError
+from telethon.errors import MessageNotModifiedError, RPCError
 from telethon.sessions import StringSession
 from telethon.tl.functions import PingRequest
 from telethon.tl.functions.channels import CreateChannelRequest
-from telethon.tl.types import Channel, PeerChannel, PeerChat
+from telethon.tl.functions.messages import SendReactionRequest
+from telethon.tl.types import (
+    Channel,
+    MessageActionPinMessage,
+    PeerChannel,
+    PeerChat,
+    ReactionEmoji,
+)
 
 from tg_scheduler.config import Config, RuntimeSettings, parse_timezone, tz_label
 
@@ -35,7 +42,21 @@ class ScheduledJob:
     target_peer: Any
     message: str
     target_dt: datetime
+    source_msg_id: int
     task: asyncio.Task[None] | None = None
+
+
+@dataclass
+class BotState:
+    settings: RuntimeSettings
+    control_entity: Any
+    control_peer_id: int
+    jobs: dict[str, ScheduledJob] = field(default_factory=dict)
+    msg_to_job: dict[int, str] = field(default_factory=dict)
+    last_seen_text: dict[int, str] = field(default_factory=dict)
+    status_msg_id: int | None = None
+    last_event: str = "Ready. Send `/send <target> <time> <message>` below."
+    bg_tasks: set[asyncio.Task[None]] = field(default_factory=set)
 
 
 def parse_target_time(raw: str, tz: tzinfo) -> datetime:
@@ -84,23 +105,92 @@ async def measure_min_rtt(client: TelegramClient, samples: int = 3) -> float:
     return best
 
 
-def format_settings_message(settings: RuntimeSettings, control_id: int) -> str:
-    now_local = datetime.now(settings.tz)
-    return (
-        "🟢 **TG Scheduler Online**\n"
-        f"• Current time: `{now_local.strftime('%Y-%m-%d %H:%M:%S')}` "
-        f"(`{tz_label(settings.tz)}`)\n"
-        f"• Extra offset: `{settings.offset_ms:+.1f} ms`\n"
-        f"• Wake-up lead: `{settings.lead_sec:.1f} s`\n"
-        f"• Control chat ID: `{control_id}`\n\n"
-        "**Quick config:**\n"
-        "`/tz Europe/Minsk` (or `UTC+3`, `Europe/Moscow`)\n"
-        "`/offset <ms>` — fine-tune timing (e.g. `/offset -30`)\n"
-        "`/lead <sec>` — pre-warm lead time (default `3.0`)\n"
-        "`/chats [filter]` — list chat IDs\n"
-        "`/help` — all commands\n"
-        "💡 _Tip: Press `↑` on a command to edit & re-run it._"
-    )
+def render_dashboard(state: BotState) -> str:
+    s = state.settings
+    now_local = datetime.now(s.tz)
+    lines = [
+        "🟢 **TG Scheduler Control**",
+        f"• Clock: `{now_local.strftime('%Y-%m-%d %H:%M:%S')}` (`{tz_label(s.tz)}`)",
+        f"• Offset: `{s.offset_ms:+.1f} ms` | Lead: `{s.lead_sec:.1f} s` "
+        f"| ID: `{state.control_peer_id}`",
+        "",
+        f"**Status:** {state.last_event}",
+    ]
+    if state.jobs:
+        lines.append("")
+        lines.append(f"**Pending ({len(state.jobs)}):**")
+        for job in list(state.jobs.values())[-5:]:
+            ts_str = job.target_dt.strftime("%H:%M:%S.%f")[:-3]
+            lines.append(f"• `{job.job_id}` → `{job.target_label}` at `{ts_str}`")
+    lines.append("")
+    lines.append("_Use `↑` on your last `/send` to edit & reschedule. `/help` for commands._")
+    return "\n".join(lines)
+
+
+async def update_dashboard(
+    client: TelegramClient,
+    state: BotState,
+    last_event: str | None = None,
+) -> None:
+    if last_event is not None:
+        state.last_event = last_event
+
+    text = render_dashboard(state)
+    if state.status_msg_id is not None:
+        try:
+            await client.edit_message(state.control_entity, state.status_msg_id, text)
+            return
+        except MessageNotModifiedError:
+            return
+        except RPCError:
+            state.status_msg_id = None
+
+    msg = await client.send_message(state.control_entity, text)
+    state.status_msg_id = msg.id
+    try:
+        await msg.pin(notify=False)
+        async for recent in client.iter_messages(state.control_entity, limit=5):
+            if isinstance(getattr(recent, "action", None), MessageActionPinMessage):
+                await recent.delete()
+    except RPCError:
+        pass
+
+
+async def react_safe(
+    client: TelegramClient,
+    peer: Any,
+    msg_id: int,
+    emoji: str,
+) -> None:
+    try:
+        await client(
+            SendReactionRequest(
+                peer=peer,
+                msg_id=msg_id,
+                reaction=[ReactionEmoji(emoticon=emoji)],
+            )
+        )
+    except RPCError:
+        pass
+
+
+def spawn_temp_toast(
+    client: TelegramClient,
+    state: BotState,
+    text: str,
+    delay: float = 4.0,
+) -> None:
+    async def _toast() -> None:
+        try:
+            msg = await client.send_message(state.control_entity, text)
+            await asyncio.sleep(delay)
+            await msg.delete()
+        except RPCError:
+            pass
+
+    task = asyncio.create_task(_toast())
+    state.bg_tasks.add(task)
+    task.add_done_callback(state.bg_tasks.discard)
 
 
 async def resolve_control_channel(client: TelegramClient, cfg: Config) -> Any:
@@ -165,27 +255,22 @@ async def resolve_target_peer(client: TelegramClient, target_raw: str) -> Any:
 async def precision_send_job(
     client: TelegramClient,
     job: ScheduledJob,
-    jobs: dict[str, ScheduledJob],
-    settings: RuntimeSettings,
-    control_entity: Any,
+    state: BotState,
 ) -> None:
-    tz = settings.tz
+    tz = state.settings.tz
     try:
-        # 1. Sleep until lead_sec before target time
         target_ts = job.target_dt.timestamp()
-        wake_up_delay = (target_ts - settings.lead_sec) - time.time()
+        wake_up_delay = (target_ts - state.settings.lead_sec) - time.time()
         if wake_up_delay > 0:
             await asyncio.sleep(wake_up_delay)
 
-        # 2. Ensure connection is warm & measure current network RTT
         if not client.is_connected():
             await client.connect()
 
         rtt = await measure_min_rtt(client, samples=3)
         one_way_delay = min(rtt / 2.0, 0.250)
-        fire_ts = target_ts - one_way_delay + (settings.offset_ms / 1000.0)
+        fire_ts = target_ts - one_way_delay + (state.settings.offset_ms / 1000.0)
 
-        # 3. Async sleep until ~2ms before fire_ts, then spin for sub-ms precision
         remaining = fire_ts - time.time()
         if remaining > 0.002:
             await asyncio.sleep(remaining - 0.002)
@@ -200,23 +285,26 @@ async def precision_send_job(
 
         server_time = sent.date.astimezone(tz)
         report = (
-            f"✅ **Sent** (`{job.job_id}` → `{job.target_label}`)\n"
-            f"• Target ({tz_label(tz)}): `{job.target_dt.strftime('%H:%M:%S.%f')[:-3]}`\n"
-            f"• One-way RTT comp: `{one_way_delay * 1000:.1f} ms` "
-            f"(offset `{settings.offset_ms:+.1f} ms`)\n"
-            f"• Fired locally: `{fired_local.strftime('%H:%M:%S.%f')[:-3]}`\n"
-            f"• Ack received: `{ack_local.strftime('%H:%M:%S.%f')[:-3]}`\n"
-            f"• Telegram server timestamp: `{server_time.strftime('%H:%M:%S')}`"
+            f"✅ Sent `{job.job_id}` → `{job.target_label}` | "
+            f"Target `{job.target_dt.strftime('%H:%M:%S.%f')[:-3]}` | "
+            f"RTT comp `{one_way_delay * 1000:.1f} ms` | "
+            f"Fired `{fired_local.strftime('%H:%M:%S.%f')[:-3]}` | "
+            f"Ack `{ack_local.strftime('%H:%M:%S.%f')[:-3]}` | "
+            f"Server `{server_time.strftime('%H:%M:%S')}`"
         )
-        await client.send_message(control_entity, report)
+        state.jobs.pop(job.job_id, None)
+        await react_safe(client, state.control_entity, job.source_msg_id, "🔥")
+        await update_dashboard(client, state, report)
     except asyncio.CancelledError:
         logger.info("Job %s cancelled.", job.job_id)
         raise
     except Exception as exc:
         logger.exception("Failed job %s", job.job_id)
-        await client.send_message(control_entity, f"❌ Job `{job.job_id}` failed: `{exc}`")
+        state.jobs.pop(job.job_id, None)
+        await react_safe(client, state.control_entity, job.source_msg_id, "👎")
+        await update_dashboard(client, state, f"❌ Job `{job.job_id}` failed: `{exc}`")
     finally:
-        jobs.pop(job.job_id, None)
+        state.jobs.pop(job.job_id, None)
 
 
 async def start_http_server(
@@ -248,9 +336,6 @@ async def start_http_server(
 async def async_main() -> None:
     cfg = Config.from_env()
     settings = RuntimeSettings.load(cfg)
-    jobs: dict[str, ScheduledJob] = {}
-    msg_to_job: dict[int, str] = {}
-    last_seen_text: dict[int, str] = {}
 
     client = TelegramClient(
         StringSession(cfg.string_session),
@@ -265,26 +350,30 @@ async def async_main() -> None:
     control_peer_id = utils.get_peer_id(control_entity)
     logger.info("Using control chat: %s (id=%s)", DEFAULT_CONTROL_TITLE, control_peer_id)
 
-    await client.send_message(
-        control_entity,
-        format_settings_message(settings, control_peer_id),
+    state = BotState(
+        settings=settings,
+        control_entity=control_entity,
+        control_peer_id=control_peer_id,
     )
+    await update_dashboard(client, state)
 
     @client.on(events.NewMessage(chats=[control_peer_id]))
     @client.on(events.MessageEdited(chats=[control_peer_id]))
     async def on_control_message(
         event: events.NewMessage.Event | events.MessageEdited.Event,
     ) -> None:
+        if event.id == state.status_msg_id:
+            return
+
         text = (event.raw_text or "").strip()
 
-        # Ignore non-text edits (e.g. Telegram attaching a URL link preview)
         if isinstance(event, events.MessageEdited.Event):
-            if last_seen_text.get(event.id) == text:
+            if state.last_seen_text.get(event.id) == text:
                 return
 
-        if len(last_seen_text) >= 200:
-            last_seen_text.pop(next(iter(last_seen_text)))
-        last_seen_text[event.id] = text
+        if len(state.last_seen_text) >= 200:
+            state.last_seen_text.pop(next(iter(state.last_seen_text)))
+        state.last_seen_text[event.id] = text
 
         if not text.startswith("/"):
             return
@@ -299,12 +388,12 @@ async def async_main() -> None:
                 "`/chats [filter]` — list your chat IDs\n"
                 "`/list` — show pending jobs\n"
                 "`/cancel [id]` — cancel job (or last scheduled if no ID)\n"
-                "`/clear [count]` — delete chat history (or last N messages)\n"
-                "`/settings` — show current settings & clock\n"
+                "`/clear [count]` — delete chat history (keeps pinned dashboard)\n"
+                "`/settings` — refresh pinned status panel\n"
                 "`/tz <zone>` — set timezone (e.g. `Europe/Minsk`, `UTC+3`)\n"
                 "`/offset <ms>` — set timing offset in ms\n"
                 "`/lead <sec>` — set pre-warm lead time in seconds\n"
-                "💡 _Tip: Press `↑` to edit & re-run any command._"
+                "💡 _Press `↑` on your `/send` command to edit & re-run it._"
             )
             return
 
@@ -328,70 +417,70 @@ async def async_main() -> None:
             return
 
         if cmd == "/settings":
-            await event.reply(format_settings_message(settings, control_peer_id))
+            await react_safe(client, control_entity, event.id, "👍")
+            await update_dashboard(client, state, "Refreshed settings.")
             return
 
         if cmd == "/tz":
             if len(parts) < 2:
                 now_local = datetime.now(settings.tz)
-                await event.reply(
-                    f"Current timezone: `{tz_label(settings.tz)}` "
-                    f"(`{now_local.strftime('%H:%M:%S')}`)\n"
-                    "Usage: `/tz Europe/Minsk` or `/tz UTC+3`"
+                spawn_temp_toast(
+                    client,
+                    state,
+                    f"Timezone: `{tz_label(settings.tz)}` (`{now_local.strftime('%H:%M:%S')}`)",
                 )
                 return
             raw_tz = text.split(maxsplit=1)[1].strip()
             try:
                 new_tz = parse_timezone(raw_tz)
             except ValueError as err:
-                await event.reply(f"❌ {err}")
+                spawn_temp_toast(client, state, f"❌ {err}")
                 return
             settings.timezone_str = raw_tz
             settings.tz = new_tz
             settings.save()
-            now_local = datetime.now(settings.tz)
-            await event.reply(
-                f"✅ Timezone set to `{tz_label(settings.tz)}`. "
-                f"Current time: `{now_local.strftime('%Y-%m-%d %H:%M:%S')}`"
-            )
+            await react_safe(client, control_entity, event.id, "👍")
+            await update_dashboard(client, state, f"Timezone set to `{tz_label(new_tz)}`.")
             return
 
         if cmd == "/offset":
             if len(parts) < 2:
-                await event.reply(f"Current offset: `{settings.offset_ms:+.1f} ms`")
+                spawn_temp_toast(client, state, f"Current offset: `{settings.offset_ms:+.1f} ms`")
                 return
             try:
                 val = float(parts[1])
             except ValueError:
-                await event.reply("❌ Usage: `/offset <ms>` (e.g. `/offset -25`)")
+                spawn_temp_toast(client, state, "❌ Usage: `/offset <ms>` (e.g. `/offset -25`)")
                 return
             settings.offset_ms = val
             settings.save()
-            await event.reply(f"✅ Extra timing offset set to `{val:+.1f} ms`.")
+            await react_safe(client, control_entity, event.id, "👍")
+            await update_dashboard(client, state, f"Offset set to `{val:+.1f} ms`.")
             return
 
         if cmd == "/lead":
             if len(parts) < 2:
-                await event.reply(f"Current lead time: `{settings.lead_sec:.1f} s`")
+                spawn_temp_toast(client, state, f"Current lead: `{settings.lead_sec:.1f} s`")
                 return
             try:
                 val = float(parts[1])
                 if not (0.5 <= val <= 30.0):
                     raise ValueError
             except ValueError:
-                await event.reply("❌ Usage: `/lead <seconds>` (between `0.5` and `30.0`)")
+                spawn_temp_toast(client, state, "❌ Usage: `/lead <seconds>` (`0.5`–`30.0`)")
                 return
             settings.lead_sec = val
             settings.save()
-            await event.reply(f"✅ Wake-up lead time set to `{val:.1f} s`.")
+            await react_safe(client, control_entity, event.id, "👍")
+            await update_dashboard(client, state, f"Lead time set to `{val:.1f} s`.")
             return
 
         if cmd == "/list":
-            if not jobs:
+            if not state.jobs:
                 await event.reply("No pending jobs.")
                 return
             lines = []
-            for job in jobs.values():
+            for job in state.jobs.values():
                 ts_str = job.target_dt.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
                 lines.append(
                     f"• `{job.job_id}` → `{job.target_label}` at `{ts_str}`"
@@ -400,18 +489,20 @@ async def async_main() -> None:
             return
 
         if cmd == "/cancel":
-            if not jobs:
-                await event.reply("No pending jobs to cancel.")
+            if not state.jobs:
+                spawn_temp_toast(client, state, "No pending jobs to cancel.")
                 return
-            job_id = parts[1].strip() if len(parts) >= 2 else next(reversed(jobs))
-            job = jobs.get(job_id)
+            job_id = parts[1].strip() if len(parts) >= 2 else next(reversed(state.jobs))
+            job = state.jobs.pop(job_id, None)
             if not job or not job.task:
-                await event.reply(f"Job `{job_id}` not found.")
+                spawn_temp_toast(client, state, f"Job `{job_id}` not found.")
                 return
             job.task.cancel()
-            await event.reply(
-                f"🛑 Cancelled `{job_id}` (`{job.target_label}` at "
-                f"`{job.target_dt.strftime('%H:%M:%S')}`)."
+            await react_safe(client, control_entity, event.id, "👍")
+            await update_dashboard(
+                client,
+                state,
+                f"🛑 Cancelled `{job_id}` (`{job.target_label}`).",
             )
             return
 
@@ -423,12 +514,14 @@ async def async_main() -> None:
                     if count_limit <= 0:
                         raise ValueError
                 except ValueError:
-                    await event.reply("❌ Usage: `/clear` or `/clear <count>`")
+                    spawn_temp_toast(client, state, "❌ Usage: `/clear` or `/clear <count>`")
                     return
 
             ids: list[int] = []
             fetch_limit = (count_limit + 1) if count_limit is not None else 500
             async for msg in client.iter_messages(control_entity, limit=fetch_limit):
+                if msg.id == state.status_msg_id:
+                    continue
                 if msg.id == 1 and getattr(msg, "action", None) is not None:
                     continue
                 ids.append(msg.id)
@@ -442,21 +535,15 @@ async def async_main() -> None:
                 except RPCError as err:
                     logger.warning("Failed deleting some messages: %s", err)
 
-            notice = await client.send_message(
-                control_entity,
-                f"🧹 Cleared {deleted} message(s).",
-            )
-            await asyncio.sleep(3)
-            try:
-                await notice.delete()
-            except RPCError:
-                pass
+            await update_dashboard(client, state, f"🧹 Cleared {deleted} message(s).")
             return
 
         if cmd == "/send":
             if len(parts) < 4:
-                await event.reply(
-                    "Usage: `/send <@user_or_id> <HH:MM[:SS[.mmm]]> <message>`"
+                spawn_temp_toast(
+                    client,
+                    state,
+                    "❌ Usage: `/send <@user_or_id> <HH:MM[:SS[.mmm]]> <message>`",
                 )
                 return
 
@@ -465,20 +552,23 @@ async def async_main() -> None:
             try:
                 target_dt = parse_target_time(time_raw, settings.tz)
             except ValueError as err:
-                await event.reply(f"❌ {err}")
+                spawn_temp_toast(client, state, f"❌ {err}")
                 return
 
             try:
                 peer = await resolve_target_peer(client, target_raw)
             except (ValueError, RPCError, OSError) as err:
-                await event.reply(f"❌ Could not resolve chat `{target_raw}`: `{err}`")
+                spawn_temp_toast(
+                    client,
+                    state,
+                    f"❌ Could not resolve `{target_raw}`: `{err}`",
+                )
                 return
 
-            # If this message was edited while its previous job is still pending, replace it
             replaced_id: str | None = None
-            prev_job_id = msg_to_job.get(event.id)
-            if prev_job_id and prev_job_id in jobs:
-                prev_job = jobs[prev_job_id]
+            prev_job_id = state.msg_to_job.get(event.id)
+            if prev_job_id and prev_job_id in state.jobs:
+                prev_job = state.jobs.pop(prev_job_id)
                 if prev_job.task:
                     prev_job.task.cancel()
                     replaced_id = prev_job_id
@@ -490,22 +580,25 @@ async def async_main() -> None:
                 target_peer=peer,
                 message=msg_body,
                 target_dt=target_dt,
+                source_msg_id=event.id,
             )
-            job.task = asyncio.create_task(
-                precision_send_job(client, job, jobs, settings, control_entity)
-            )
-            jobs[job_id] = job
-            if len(msg_to_job) >= 200:
-                msg_to_job.pop(next(iter(msg_to_job)))
-            msg_to_job[event.id] = job_id
+            state.jobs[job_id] = job
+            job.task = asyncio.create_task(precision_send_job(client, job, state))
+
+            if len(state.msg_to_job) >= 200:
+                state.msg_to_job.pop(next(iter(state.msg_to_job)))
+            state.msg_to_job[event.id] = job_id
 
             ts_str = target_dt.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-            prefix = f"♻️ Replaced `{replaced_id}` → Scheduled" if replaced_id else "⏱️ Scheduled"
-            await event.reply(
-                f"{prefix} `{job_id}` for `{ts_str} {tz_label(settings.tz)}`"
+            action = f"♻️ Replaced `{replaced_id}` →" if replaced_id else "⏱️ Scheduled"
+            await react_safe(client, control_entity, event.id, "👍")
+            await update_dashboard(
+                client,
+                state,
+                f"{action} `{job_id}` → `{target_raw}` at `{ts_str}`",
             )
 
-    await start_http_server(cfg.port, client, jobs)
+    await start_http_server(cfg.port, client, state.jobs)
     await client.run_until_disconnected()
 
 
