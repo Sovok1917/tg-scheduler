@@ -98,7 +98,8 @@ def format_settings_message(settings: RuntimeSettings, control_id: int) -> str:
         "`/offset <ms>` — fine-tune timing (e.g. `/offset -30`)\n"
         "`/lead <sec>` — pre-warm lead time (default `3.0`)\n"
         "`/chats [filter]` — list chat IDs\n"
-        "`/help` — all commands"
+        "`/help` — all commands\n"
+        "💡 _Tip: Press `↑` on a command to edit & re-run it._"
     )
 
 
@@ -156,7 +157,6 @@ async def resolve_target_peer(client: TelegramClient, target_raw: str) -> Any:
             except ValueError:
                 continue
         if attempt == 0:
-            # Refresh full dialog cache in case the group is older/archived
             await client.get_dialogs(limit=300)
 
     raise ValueError(f"Cannot find any user, group, or channel with ID '{target_raw}'.")
@@ -249,6 +249,8 @@ async def async_main() -> None:
     cfg = Config.from_env()
     settings = RuntimeSettings.load(cfg)
     jobs: dict[str, ScheduledJob] = {}
+    msg_to_job: dict[int, str] = {}
+    last_seen_text: dict[int, str] = {}
 
     client = TelegramClient(
         StringSession(cfg.string_session),
@@ -269,8 +271,21 @@ async def async_main() -> None:
     )
 
     @client.on(events.NewMessage(chats=[control_peer_id]))
-    async def on_control_message(event: events.NewMessage.Event) -> None:
+    @client.on(events.MessageEdited(chats=[control_peer_id]))
+    async def on_control_message(
+        event: events.NewMessage.Event | events.MessageEdited.Event,
+    ) -> None:
         text = (event.raw_text or "").strip()
+
+        # Ignore non-text edits (e.g. Telegram attaching a URL link preview)
+        if isinstance(event, events.MessageEdited.Event):
+            if last_seen_text.get(event.id) == text:
+                return
+
+        if len(last_seen_text) >= 200:
+            last_seen_text.pop(next(iter(last_seen_text)))
+        last_seen_text[event.id] = text
+
         if not text.startswith("/"):
             return
 
@@ -288,7 +303,8 @@ async def async_main() -> None:
                 "`/settings` — show current settings & clock\n"
                 "`/tz <zone>` — set timezone (e.g. `Europe/Minsk`, `UTC+3`)\n"
                 "`/offset <ms>` — set timing offset in ms\n"
-                "`/lead <sec>` — set pre-warm lead time in seconds"
+                "`/lead <sec>` — set pre-warm lead time in seconds\n"
+                "💡 _Tip: Press `↑` to edit & re-run any command._"
             )
             return
 
@@ -458,6 +474,15 @@ async def async_main() -> None:
                 await event.reply(f"❌ Could not resolve chat `{target_raw}`: `{err}`")
                 return
 
+            # If this message was edited while its previous job is still pending, replace it
+            replaced_id: str | None = None
+            prev_job_id = msg_to_job.get(event.id)
+            if prev_job_id and prev_job_id in jobs:
+                prev_job = jobs[prev_job_id]
+                if prev_job.task:
+                    prev_job.task.cancel()
+                    replaced_id = prev_job_id
+
             job_id = uuid.uuid4().hex[:6]
             job = ScheduledJob(
                 job_id=job_id,
@@ -470,10 +495,14 @@ async def async_main() -> None:
                 precision_send_job(client, job, jobs, settings, control_entity)
             )
             jobs[job_id] = job
+            if len(msg_to_job) >= 200:
+                msg_to_job.pop(next(iter(msg_to_job)))
+            msg_to_job[event.id] = job_id
 
             ts_str = target_dt.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+            prefix = f"♻️ Replaced `{replaced_id}` → Scheduled" if replaced_id else "⏱️ Scheduled"
             await event.reply(
-                f"⏱️ Scheduled `{job_id}` for `{ts_str} {tz_label(settings.tz)}`"
+                f"{prefix} `{job_id}` for `{ts_str} {tz_label(settings.tz)}`"
             )
 
     await start_http_server(cfg.port, client, jobs)
